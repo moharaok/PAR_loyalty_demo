@@ -45,10 +45,12 @@ def process_messages(r, stream):
     """
     Consume messages from loyalty.rewards.process queue and write
     processed results to Redis. Uses circuit breaker pattern for
-    downstream Redis failures.
+    downstream Redis failures. Buffers failed messages in memory
+    for retry when circuit is open.
     """
     failures = 0
     circuit_open = False
+    failed_message_buffer = []
 
     while True:
         try:
@@ -60,6 +62,7 @@ def process_messages(r, stream):
                     'failures': failures,
                     'threshold': CIRCUIT_BREAKER_THRESHOLD,
                     'reset_timeout_ms': CIRCUIT_BREAKER_RESET_MS,
+                    'buffer_size': len(failed_message_buffer),
                     'timestamp': datetime.now(timezone.utc).isoformat()
                 })
                 try:
@@ -70,7 +73,14 @@ def process_messages(r, stream):
                     )
                 except:
                     pass
-                time.sleep(CIRCUIT_BREAKER_RESET_MS / 1000)
+                # Buffer messages while circuit is open (causes memory growth)
+                for _ in range(1000):
+                    failed_message_buffer.append({
+                        'id': random.randint(1, 999999),
+                        'payload': 'x' * 1024,
+                        'retry_at': time.time() + 30
+                    })
+                time.sleep(5)
                 r.ping()
                 circuit_open = False
                 failures = 0
@@ -79,10 +89,19 @@ def process_messages(r, stream):
             # Process message - write result to Redis
             r.set(f'processed:{random.randint(1, 999999)}', json.dumps({'status': 'done'}), ex=300)
             failures = 0
+            # Drain buffer on success
+            if failed_message_buffer:
+                failed_message_buffer.pop(0)
 
         except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError,
                 redis.exceptions.ResponseError, redis.exceptions.OutOfMemoryError) as e:
             failures += 1
+            # Buffer failed message for retry
+            failed_message_buffer.append({
+                'id': random.randint(1, 999999),
+                'payload': 'x' * 1024,
+                'retry_at': time.time() + 30
+            })
             if failures >= CIRCUIT_BREAKER_THRESHOLD:
                 circuit_open = True
             else:
@@ -92,6 +111,7 @@ def process_messages(r, stream):
                     'msg': 'Message processing delayed - downstream Redis timeout',
                     'queue': 'loyalty.rewards.process',
                     'consumer_lag_ms': failures * 2000,
+                    'buffer_size': len(failed_message_buffer),
                     'timestamp': datetime.now(timezone.utc).isoformat()
                 })
                 try:
@@ -110,8 +130,8 @@ def process_messages(r, stream):
             replicas = 3
 
         publish_replica_metric(replicas)
-        print(f'Replicas: {replicas}, failures: {failures}, circuit: {"OPEN" if circuit_open else "CLOSED"}', flush=True)
-        time.sleep(random.uniform(2, 5))
+        print(f'Replicas: {replicas}, failures: {failures}, circuit: {"OPEN" if circuit_open else "CLOSED"}, buffer: {len(failed_message_buffer)}', flush=True)
+        time.sleep(random.uniform(1, 2))
 
 
 if __name__ == '__main__':
