@@ -1,0 +1,100 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sidekiq-worker
+  namespace: loyalty
+  labels:
+    app: sidekiq-worker
+    team: loyalty-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sidekiq-worker
+  template:
+    metadata:
+      labels:
+        app: sidekiq-worker
+        team: loyalty-platform
+    spec:
+      serviceAccountName: loyalty-service-account
+      containers:
+        - name: sidekiq-worker
+          image: python:3.12-slim
+          command: ["sh", "-c"]
+          args:
+            - |
+              pip install -q redis boto3
+              python3 << 'EOF'
+              import redis, json, time, random, os, boto3
+              from datetime import datetime, timezone
+
+              host = os.environ['REDIS_HOST']
+              region = os.environ.get('AWS_REGION', 'us-east-1')
+              env = os.environ.get('ENVIRONMENT', 'production')
+              cw = boto3.client('cloudwatch', region_name=region)
+              logs_client = boto3.client('logs', region_name=region)
+              log_group = f'/aws/eks/{env}/sidekiq-worker'
+
+              stream = f'sidekiq-worker/{datetime.now(timezone.utc).strftime("%Y%m%d")}'
+              try:
+                  logs_client.create_log_stream(logGroupName=log_group, logStreamName=stream)
+              except: pass
+
+              r = redis.Redis(host=host, port=6379, decode_responses=True)
+              print(f'Connected to Redis at {host}', flush=True)
+              print('Starting loyalty_nightly_sync job simulation...', flush=True)
+
+              batch = 0
+              while True:
+                  pipe = r.pipeline()
+                  for i in range(5000):
+                      payload = json.dumps({'class': 'LoyaltyNightlySyncWorker', 'args': [random.randint(1, 999999)], 'queue': 'loyalty_nightly_sync', 'created_at': time.time()})
+                      pipe.rpush('queue:loyalty_nightly_sync', payload)
+                  try:
+                      pipe.execute()
+                  except (redis.exceptions.ResponseError, redis.exceptions.OutOfMemoryError) as e:
+                      if 'OOM' in str(e) or 'maxmemory' in str(e) or isinstance(e, redis.exceptions.OutOfMemoryError):
+                          print(f'Redis OOM - queue full at batch {batch}', flush=True)
+                          log_event = json.dumps({'level': 'ERROR', 'service': 'sidekiq-worker', 'msg': f'Redis OOM: {e}', 'queue': 'loyalty_nightly_sync', 'batch': batch, 'timestamp': datetime.now(timezone.utc).isoformat()})
+                          try:
+                              logs_client.put_log_events(logGroupName=log_group, logStreamName=stream, logEvents=[{'timestamp': int(time.time()*1000), 'message': log_event}])
+                          except: pass
+                          try:
+                              info = r.info('memory')
+                              used = info.get('used_memory', 0)
+                              max_mem = info.get('maxmemory', 1) or info.get('total_system_memory', 1)
+                              pct = (used / max_mem) * 100 if max_mem > 0 else 100
+                              cw.put_metric_data(Namespace=f'PAR/{env}/ElastiCache', MetricData=[{'MetricName': 'DatabaseMemoryUsagePercentage', 'Value': min(100, pct), 'Unit': 'Percent', 'Dimensions': [{'Name': 'ReplicationGroupId', 'Value': f'{env}-loyalty-redis'}]}])
+                          except: pass
+                          time.sleep(30)
+                          continue
+                      raise
+
+                  batch += 1
+                  queue_size = r.llen('queue:loyalty_nightly_sync')
+
+                  log_event = json.dumps({'level': 'INFO', 'service': 'sidekiq-worker', 'msg': 'Queue stats', 'queue': 'loyalty_nightly_sync', 'size': queue_size, 'latency_seconds': batch * 45, 'scheduled': queue_size + random.randint(1000, 5000), 'timestamp': datetime.now(timezone.utc).isoformat()})
+                  try:
+                      logs_client.put_log_events(logGroupName=log_group, logStreamName=stream, logEvents=[{'timestamp': int(time.time()*1000), 'message': log_event}])
+                  except: pass
+
+                  info = r.info('memory')
+                  used = info.get('used_memory', 0)
+                  max_mem = info.get('maxmemory', 1) or info.get('total_system_memory', 1)
+                  pct = (used / max_mem) * 100 if max_mem > 0 else 0
+                  cw.put_metric_data(Namespace=f'PAR/{env}/ElastiCache', MetricData=[{'MetricName': 'DatabaseMemoryUsagePercentage', 'Value': min(100, pct), 'Unit': 'Percent', 'Dimensions': [{'Name': 'ReplicationGroupId', 'Value': f'{env}-loyalty-redis'}]}])
+
+                  print(f'Batch {batch}: queue_size={queue_size}, memory={pct:.1f}%', flush=True)
+                  time.sleep(2)
+              EOF
+          envFrom:
+            - configMapRef:
+                name: loyalty-config
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "200m"
